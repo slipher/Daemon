@@ -177,6 +177,14 @@ static Cvar::Cvar<bool> vm_nacl_qualification(
 	Cvar::INIT, true);
 #endif // defined(DAEMON_NACL_RUNTIME_ENABLED)
 
+namespace VmFlag {
+enum {
+	InheritEnvironment = BIT(0), // used only with box64
+	UseArmhfMultiarch = BIT(1), // used only on arm64 Linux
+	ReserveMemory = BIT(2), // used only on i686 Windows
+};
+}
+
 namespace VM {
 
 #if defined(DAEMON_NACL_RUNTIME_LINUX)
@@ -223,7 +231,7 @@ static bool OnArm64()
 #endif
 
 // Platform-specific code to load a module
-static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::Socket, IPC::Socket> pair, const char* const* args, bool reserve_mem, FS::File stderrRedirect = FS::File(), bool inheritEnvironment = false)
+static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::Socket, IPC::Socket> pair, const char* const* args, FS::File stderrRedirect = FS::File(), int vmFlags = 0)
 {
 #ifdef _WIN32
 	// Inherit the socket in the child process
@@ -291,7 +299,7 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 	startupInfo.cb = sizeof(startupInfo);
 	if (!CreateProcessW(nullptr, &wcmdline[0], nullptr, nullptr,
 	                    TRUE, CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW,
-	                    inheritEnvironment ? nullptr : emptyEnvironment,
+	                    emptyEnvironment,
 	                    nullptr, &startupInfo, &processInfo)) {
 		CloseHandle(job);
 		Sys::Drop("VM: Could not create child process: %s", Sys::Win32StrError(GetLastError()));
@@ -305,11 +313,9 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 		Sys::Drop("VM: Could not assign process to job object: %s", Sys::Win32StrError(GetLastError()));
 	}
 
-#ifdef _WIN64
-	Q_UNUSED(reserve_mem);
-#else
+#if !defined(_WIN64)
 	// Attempt to reserve 1GB of address space for the NaCl sandbox
-	if (reserve_mem)
+	if (vmFlags & VmFlag::ReserveMemory)
 		VirtualAllocEx(processInfo.hProcess, nullptr, 1 << 30, MEM_RESERVE, PAGE_NOACCESS);
 #endif
 
@@ -319,8 +325,6 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 
 	return std::make_pair(job, std::move(pair.first));
 #else
-	Q_UNUSED(reserve_mem);
-
 	posix_spawn_file_actions_t fileActions;
 	if (0 != posix_spawn_file_actions_init(&fileActions) ||
 	    0 != posix_spawn_file_actions_addclose(&fileActions, pair.first.GetHandle()) ||
@@ -333,19 +337,23 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 
 	pid_t pid;
 	char* emptyEnv[2] = {};
-#if defined(DAEMON_NACL_RUNTIME_LINUX) && defined(YOKAI_ARCH_ARM64)
-	// This is harmless if lib-armhf doesn't exist (for using system multi-arch install).
-	emptyEnv[0] = const_cast<char*>("LD_LIBRARY_PATH=lib-armhf");
 
-	if (0 != posix_spawn_file_actions_addchdir_np(&fileActions, FS::GetLibPath().c_str())) {
-		Sys::Error("failed posix_spawn_file_actions_addchdir");
+#if defined(DAEMON_NACL_RUNTIME_LINUX) && defined(YOKAI_ARCH_ARM64)
+	if (vmFlags & VmFlag::UseArmhfMultiarch) {
+		// This is harmless if lib-armhf doesn't exist (for using system multi-arch install).
+		emptyEnv[0] = const_cast<char*>("LD_LIBRARY_PATH=lib-armhf");
+
+		if (0 != posix_spawn_file_actions_addchdir_np(&fileActions, FS::GetLibPath().c_str())) {
+			Sys::Error("failed posix_spawn_file_actions_addchdir");
+		}
 	}
-#endif
+#endif // !DAEMON_NACL_RUNTIME_LINUX
+
 	// By default, the child process gets an empty environment for sandboxing.
 	// When Box64 emulation is used, the child needs to inherit the parent's
 	// environment so Box64 can find its configuration (e.g. ~/.box64rc, HOME)
 	// and honor settings like BOX64_DYNAREC_PERFMAP.
-	char** envp = inheritEnvironment ? environ : emptyEnv;
+	char** envp = vmFlags & VmFlag::InheritEnvironment ? environ : emptyEnv;
 	int err = posix_spawn(&pid, args[0], &fileActions, nullptr, const_cast<char* const*>(args), envp);
 	posix_spawn_file_actions_destroy(&fileActions);
 	if (err != 0) {
@@ -362,7 +370,6 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(std::pair<IPC::Socket,
 	std::vector<const char*> args;
 	char rootSocketRedir[32];
 	FS::File stderrRedirect;
-	bool inheritEnvironment = false;
 
 #if defined(DAEMON_NACL_RUNTIME_PATH)
 	const char* naclPath = DAEMON_NACL_RUNTIME_PATH_STRING;
@@ -427,11 +434,13 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(std::pair<IPC::Socket,
 		Sys::Error("NaCl integrated runtime not found: %s", irt);
 	}
 
+	int vmFlags = 0;
+
 #if defined(DAEMON_NACL_BOX64_EMULATION)
 	std::string box64Path = ResolveBox64Path(naclPath);
 	Log::Notice("Using Box64 emulator: %s", box64Path);
 	args.push_back(box64Path.c_str());
-	inheritEnvironment = true;
+	vmFlags |= VmFlag::InheritEnvironment;
 #endif
 
 #if defined(DAEMON_NACL_RUNTIME_LINUX)
@@ -560,7 +569,18 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(std::pair<IPC::Socket,
 		Log::Notice("Using loader args: %s", commandLine.c_str());
 	}
 
-	return InternalLoadModule(std::move(pair), args.data(), true, std::move(stderrRedirect), inheritEnvironment);
+#if defined(DAEMON_NACL_RUNTIME_LINUX) && defined(YOKAI_ARCH_ARM64)
+	if (arch == "armhf") {
+		vmFlags |= VmFlag::UseArmhfMultiarch;
+	}
+#endif
+
+#if defined(_WIN32) && !defined(_WIN64)
+	// FIXME: probably should only do this if actually using the i686 NaCl loader
+	vmFlags |= VmFlag::ReserveMemory;
+#endif
+
+	return InternalLoadModule(std::move(pair), args.data(), std::move(stderrRedirect), vmFlags);
 }
 #endif // DAEMON_NACL_RUNTIME_ENABLED
 
@@ -581,7 +601,7 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNativeVM(std::pair<IPC::Socke
 
 	Log::Notice("Loading VM module %s...", module.c_str());
 
-	return InternalLoadModule(std::move(pair), args.data(), true);
+	return InternalLoadModule(std::move(pair), args.data());
 }
 
 static IPC::Socket CreateInProcessNativeVM(std::pair<IPC::Socket, IPC::Socket> pair, Str::StringRef name, VM::VMBase::InProcessInfo& inProcess) {
