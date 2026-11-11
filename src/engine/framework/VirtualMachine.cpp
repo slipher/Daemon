@@ -365,7 +365,7 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 }
 
 #if defined(DAEMON_NACL_RUNTIME_ENABLED)
-static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(std::pair<IPC::Socket, IPC::Socket> pair, Str::StringRef name, bool debug, bool extract, int debugLoader) {
+static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, bool debug, bool extract, int debugLoader) {
 	const std::string& libPath = FS::GetLibPath();
 	std::vector<const char*> args;
 	char rootSocketRedir[32];
@@ -418,6 +418,8 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(std::pair<IPC::Socket,
 	} else {
 		modulePath = FS::Path::Build(libPath, moduleName);
 	}
+
+	std::pair<IPC::Socket, IPC::Socket> pair = IPC::Socket::CreatePair();
 
 	// Generate command line
 	Q_snprintf(rootSocketRedir, sizeof(rootSocketRedir), "%d:%d", ROOT_SOCKET_FD, (int)(intptr_t)pair.second.GetHandle());
@@ -584,10 +586,11 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(std::pair<IPC::Socket,
 }
 #endif // DAEMON_NACL_RUNTIME_ENABLED
 
-static std::pair<Sys::OSHandle, IPC::Socket> CreateNativeVM(std::pair<IPC::Socket, IPC::Socket> pair, Str::StringRef name, bool debug) {
+static std::pair<Sys::OSHandle, IPC::Socket> CreateNativeVM(Str::StringRef name, bool debug) {
 	const std::string& libPath = FS::GetLibPath();
 	std::vector<const char*> args;
 
+	std::pair<IPC::Socket, IPC::Socket> pair = IPC::Socket::CreatePair();
 	std::string handleArg = std::to_string((int)(intptr_t)pair.second.GetHandle());
 
 	std::string module = FS::Path::Build(libPath, name + "-native-exe" + EXE_EXT);
@@ -604,7 +607,7 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNativeVM(std::pair<IPC::Socke
 	return InternalLoadModule(std::move(pair), args.data());
 }
 
-static IPC::Socket CreateInProcessNativeVM(std::pair<IPC::Socket, IPC::Socket> pair, Str::StringRef name, VM::VMBase::InProcessInfo& inProcess) {
+static IPC::Socket CreateInProcessNativeVM(Str::StringRef name, VM::VMBase::InProcessInfo& inProcess) {
 	std::string filename = FS::Path::Build(FS::GetLibPath(), name + "-native-dll" + DLL_EXT);
 
 	Log::Notice("Loading VM module %s...", filename.c_str());
@@ -618,6 +621,7 @@ static IPC::Socket CreateInProcessNativeVM(std::pair<IPC::Socket, IPC::Socket> p
 	if (!vmMain)
 		Sys::Drop("VM: Could not find vmMain function in %s: %s", filename, errorString);
 
+	std::pair<IPC::Socket, IPC::Socket> pair = IPC::Socket::CreatePair();
 	Sys::OSHandle vmSocketArg = pair.second.ReleaseHandle();
 	inProcess.running = true;
 	try {
@@ -659,9 +663,6 @@ void VMBase::Create()
 			Log::Warn("Couldn't open %s: %s", filename, err.message());
 	}
 
-	// Create the socket pair to get the handle for the root socket
-	std::pair<IPC::Socket, IPC::Socket> pair = IPC::Socket::CreatePair();
-
 	IPC::Socket rootSocket;
 #if !defined(DAEMON_NACL_RUNTIME_ENABLED)
 	if (type == TYPE_NACL || type == TYPE_NACL_LIBPATH) {
@@ -672,12 +673,12 @@ void VMBase::Create()
 #endif
 	if (type == TYPE_NACL || type == TYPE_NACL_LIBPATH) {
 #if defined(DAEMON_NACL_RUNTIME_ENABLED)
-		std::tie(processHandle, rootSocket) = CreateNaClVM(std::move(pair), name, params.debug.Get(), type == TYPE_NACL, params.debugLoader.Get());
+		std::tie(processHandle, rootSocket) = CreateNaClVM(name, params.debug.Get(), type == TYPE_NACL, params.debugLoader.Get());
 #endif // defined(DAEMON_NACL_RUNTIME_ENABLED)
 	} else if (type == TYPE_NATIVE_EXE) {
-		std::tie(processHandle, rootSocket) = CreateNativeVM(std::move(pair), name, params.debug.Get());
+		std::tie(processHandle, rootSocket) = CreateNativeVM(name, params.debug.Get());
 	} else {
-		rootSocket = CreateInProcessNativeVM(std::move(pair), name, inProcess);
+		rootSocket = CreateInProcessNativeVM(name, inProcess);
 	}
 	rootChannel = IPC::Channel(std::move(rootSocket));
 
