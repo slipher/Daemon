@@ -182,6 +182,7 @@ enum {
 	InheritEnvironment = BIT(0), // used only with box64
 	UseArmhfMultiarch = BIT(1), // used only on arm64 Linux
 	ReserveMemory = BIT(2), // used only on i686 Windows
+	DetectUnsupportedArch = BIT(3), // used on Linux
 };
 }
 
@@ -356,6 +357,14 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 	char** envp = vmFlags & VmFlag::InheritEnvironment ? environ : emptyEnv;
 	int err = posix_spawn(&pid, args[0], &fileActions, nullptr, const_cast<char* const*>(args), envp);
 	posix_spawn_file_actions_destroy(&fileActions);
+
+	if (vmFlags & VmFlag::DetectUnsupportedArch) {
+		if (err == ENOEXEC) {
+			Log::Warn("Failed to spawn gamelogic loader '%s' due to unsupported exec format", args[0]);
+			return {};
+		}
+	}
+
 	if (err != 0) {
 		Sys::Drop("VM: Failed to spawn process: %s", strerror(err));
 	}
@@ -365,7 +374,9 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 }
 
 #if defined(DAEMON_NACL_RUNTIME_ENABLED)
-static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, bool debug, bool extract, int debugLoader) {
+// Can return zeroes in the specific case that we detect inability to run binaries of the specified
+// architecture. Other errors result in Sys::Drop or Sys::Error.
+static std::pair<Sys::OSHandle, IPC::Socket> TryCreateNaClVM(const std::string& arch, Str::StringRef name, bool debug, bool extract, int debugLoader) {
 	const std::string& libPath = FS::GetLibPath();
 	std::vector<const char*> args;
 	char rootSocketRedir[32];
@@ -377,16 +388,6 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 	const std::string& naclPath = libPath;
 #endif // !defined(DAEMON_NACL_RUNTIME_PATH)
 
-#if !defined(_WIN32) || defined(_WIN64)
-	constexpr bool i686ForceAmd64 = false;
-#else // !( !defined(_WIN32) || defined(_WIN64) )
-	// On Windows, even if we are running a 32-bit engine, we must use the
-	// 64-bit nacl_loader if the host operating system is 64-bit.
-	SYSTEM_INFO systemInfo;
-	GetNativeSystemInfo(&systemInfo);
-	bool i686ForceAmd64 = systemInfo.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64;
-#endif // !( !defined(_WIN32) || defined(_WIN64) )
-
 #if defined(DAEMON_NACL_RUNTIME_LINUX) && defined(YOKAI_ARCH_ARM64)
 	const std::string libs_linux_armhf = "lib-armhf";
 	const std::string libld_linux_armhf = "ld-linux-armhf";
@@ -394,8 +395,6 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 	std::string libsDirPath = FS::Path::Build(libPath, libs_linux_armhf);
 	std::string libLoaderPath = FS::Path::Build(libsDirPath, libld_linux_armhf);
 #endif // defined(DAEMON_NACL_RUNTIME_LINUX) && defined(YOKAI_ARCH_ARM64)
-
-	std::string arch = i686ForceAmd64 ? "amd64" : DAEMON_NACL_ARCH_STRING;
 
 	std::string moduleName = Str::Format("%s-%s.nexe", name, arch);
 	std::string irt = FS::Path::Build(naclPath, Str::Format("irt_core-%s.nexe", arch));
@@ -439,10 +438,13 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 	int vmFlags = 0;
 
 #if defined(DAEMON_NACL_BOX64_EMULATION)
-	std::string box64Path = ResolveBox64Path(naclPath);
-	Log::Notice("Using Box64 emulator: %s", box64Path);
-	args.push_back(box64Path.c_str());
-	vmFlags |= VmFlag::InheritEnvironment;
+	bool useBox64 = arch == "amd64";
+	if (useBox64) {
+		std::string box64Path = ResolveBox64Path(naclPath);
+		Log::Notice("Using Box64 emulator: %s", box64Path);
+		args.push_back(box64Path.c_str());
+		vmFlags |= VmFlag::InheritEnvironment;
+	}
 #endif
 
 #if defined(DAEMON_NACL_RUNTIME_LINUX)
@@ -476,6 +478,7 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 
 #if defined(DAEMON_NACL_RUNTIME_LINUX) && (defined(YOKAI_ARCH_ARM64) || defined(YOKAI_ARCH_ARMHF))
 	if (enableQualification
+	&& arch == "armhf"
 	&& workaround_naclArchitecture_arm64_disableQualification.Get()) {
 		/* This is required to run armhf NaCl loader on arm64 kernel
 		otherwise nexe loading fails with this message:
@@ -501,6 +504,7 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 
 #if defined(DAEMON_NACL_BOX64_EMULATION)
 	if (enableQualification
+	&& useBox64
 	&& workaround_box64_disableQualification.Get()) {
 		/* When running the amd64 NaCl loader under Box64, the loader's
 		platform qualification will fail because the CPU is not actually x86_64.
@@ -571,6 +575,10 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 		Log::Notice("Using loader args: %s", commandLine.c_str());
 	}
 
+#if defined(DAEMON_NACL_RUNTIME_LINUX)
+	vmFlags |= VmFlag::DetectUnsupportedArch;
+#endif
+
 #if defined(DAEMON_NACL_RUNTIME_LINUX) && defined(YOKAI_ARCH_ARM64)
 	if (arch == "armhf") {
 		vmFlags |= VmFlag::UseArmhfMultiarch;
@@ -584,6 +592,41 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 
 	return InternalLoadModule(std::move(pair), args.data(), std::move(stderrRedirect), vmFlags);
 }
+
+static std::vector<std::string> GetNaClArchitectures()
+{
+#if defined(_WIN32) && !defined(_WIN64)
+	// On Windows, even if we are running a 32-bit engine, we must use the
+	// 64-bit nacl_loader if the host operating system is 64-bit.
+	SYSTEM_INFO systemInfo;
+	GetNativeSystemInfo(&systemInfo);
+	if (systemInfo.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64) {
+		return {"amd64"};
+	}
+#endif
+
+	return {DAEMON_NACL_ARCH_STRING};
+}
+
+static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, bool debug, bool extract, int debugLoader) {
+	static std::set<std::string> unavailableArchitectures;
+
+	for (const std::string& arch : GetNaClArchitectures()) {
+		if (unavailableArchitectures.find(arch) != unavailableArchitectures.end()) {
+			continue;
+		}
+		std::pair<Sys::OSHandle, IPC::Socket> handles = TryCreateNaClVM(arch, name, debug, extract, debugLoader);
+		if (handles.first) {
+			return handles;
+		} else {
+			unavailableArchitectures.insert(arch);
+		}
+	}
+
+	Sys::Error("No usable CPU architecture found for launching Native Client gamelogic");
+}
+
+
 #endif // DAEMON_NACL_RUNTIME_ENABLED
 
 static std::pair<Sys::OSHandle, IPC::Socket> CreateNativeVM(Str::StringRef name, bool debug) {
