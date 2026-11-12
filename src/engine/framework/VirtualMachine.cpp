@@ -94,14 +94,12 @@ static Cvar::Cvar<std::string> vm_box64_path(
 	"Path to the box64 binary for NaCl emulation (empty = use provided one or search PATH if missing)",
 	Cvar::NONE, "");
 
+static std::string box64Path;
+
 // Resolve box64 binary path by looking for a provided one or searching PATH if not explicitly set.
 static std::string ResolveBox64Path(std::string naclPath) {
 	std::string requestedPath = vm_box64_path.Get();
 	if (!requestedPath.empty()) {
-		if (!FS::RawPath::FileExists(requestedPath)) {
-			Sys::Error("Box64 emulation is enabled but the requested executable '%s' is missing", requestedPath);
-		}
-
 		return requestedPath;
 	}
 
@@ -128,28 +126,7 @@ static std::string ResolveBox64Path(std::string naclPath) {
 		// Log::Warn("Box64 emulation is enabled but the executable is not provided with the engine: %s", providedPath);
 	}
 
-	const char* envPath = getenv("PATH");
-	if (!envPath) {
-		Sys::Error("Box64 emulation is enabled but PATH is not set and vm.box64.path is empty.");
-	}
-
-	std::string pathStr(envPath);
-	size_t start = 0;
-	while (start < pathStr.size()) {
-		size_t end = pathStr.find(':', start);
-		if (end == std::string::npos) {
-			end = pathStr.size();
-		}
-		std::string candidate = pathStr.substr(start, end - start) + "/box64";
-		if (access(candidate.c_str(), X_OK) == 0) {
-			return candidate;
-		}
-		start = end + 1;
-	}
-
-	Sys::Error("Box64 emulation is enabled but 'box64' was not found in PATH. "
-	           "Install Box64 or set vm.box64.path to the full path of the box64 binary.");
-	return ""; // unreachable
+	return "box64";
 }
 #endif // DAEMON_NACL_BOX64_EMULATION
 #endif // DAEMON_NACL_RUNTIME_ENABLED
@@ -355,12 +332,17 @@ static std::pair<Sys::OSHandle, IPC::Socket> InternalLoadModule(std::pair<IPC::S
 	// environment so Box64 can find its configuration (e.g. ~/.box64rc, HOME)
 	// and honor settings like BOX64_DYNAREC_PERFMAP.
 	char** envp = vmFlags & VmFlag::InheritEnvironment ? environ : emptyEnv;
-	int err = posix_spawn(&pid, args[0], &fileActions, nullptr, const_cast<char* const*>(args), envp);
+	int err = posix_spawnp(&pid, args[0], &fileActions, nullptr, const_cast<char* const*>(args), envp);
 	posix_spawn_file_actions_destroy(&fileActions);
 
 	if (vmFlags & VmFlag::DetectUnsupportedArch) {
 		if (err == ENOEXEC) {
 			Log::Warn("Failed to spawn gamelogic loader '%s' due to unsupported exec format", args[0]);
+			return {};
+		}
+		if (err == ENOENT) {
+			// Should only happen with Box64 - otherwise we check existence
+			Log::Warn("Failed to spawn gamelogic loader: '%s' not found", args[0]);
 			return {};
 		}
 	}
@@ -440,7 +422,7 @@ static std::pair<Sys::OSHandle, IPC::Socket> TryCreateNaClVM(const std::string& 
 #if defined(DAEMON_NACL_BOX64_EMULATION)
 	bool useBox64 = arch == "amd64";
 	if (useBox64) {
-		std::string box64Path = ResolveBox64Path(naclPath);
+		box64Path = ResolveBox64Path(naclPath);
 		Log::Notice("Using Box64 emulator: %s", box64Path);
 		args.push_back(box64Path.c_str());
 		vmFlags |= VmFlag::InheritEnvironment;
@@ -623,7 +605,13 @@ static std::pair<Sys::OSHandle, IPC::Socket> CreateNaClVM(Str::StringRef name, b
 		}
 	}
 
-	Sys::Error("No usable CPU architecture found for launching Native Client gamelogic");
+	Sys::Error(
+		"No usable CPU architecture found for launching Native Client gamelogic"
+#if defined(DAEMON_NACL_BOX64_EMULATION)
+		"\nTo use Box64 emulation, install it or set the vm.box64.path cvar (tried: '%s')",
+		box64Path
+#endif
+	);
 }
 
 
