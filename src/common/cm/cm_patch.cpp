@@ -81,6 +81,19 @@ static bool CM_NeedsSubdivision( const vec3_t a, const vec3_t b, const vec3_t c 
 	return dist >= SUBDIVIDE_DISTANCE;
 }
 
+Cvar::Cvar<float> cm_patchCheckRadius(VM_STRING_PREFIX "cm_patchCheckRadius", "check patches for holes using this box half-size", Cvar::NONE, 0.0f);
+bool CM_DebugPositionTest( const cSurfaceCollide_t *sc, const vec3_t p, float r )
+{
+	bool CM_PositionTestInSurfaceCollide( traceWork_t *tw, const cSurfaceCollide_t *sc );
+
+	traceWork_t tw{};
+	tw.type = traceType_t::TT_AABB;
+	VectorCopy( p, tw.start ); VectorCopy( p, tw.end );
+	for ( int x = 0; x < 3; x++ ) { tw.size[ 0 ][ x ] = -r; tw.size[ 1 ][ x ] = r; }
+	for ( int b = 0; b < 8; b++ ) for ( int x = 0; x < 3; x++ ) tw.offsets[ b ][ x ] = ( b & ( 1 << x ) ) ? r : -r;
+	return CM_PositionTestInSurfaceCollide( &tw, sc );
+}
+
 /*
 ===============
 CM_Subdivide
@@ -836,6 +849,40 @@ cSurfaceCollide_t *CM_GeneratePatchCollide( int width, int height, const vec3_t 
 
 	// generate a bsp tree for the surface
 	CM_SurfaceCollideFromGrid( &grid, sc );
+
+	float dbgR = cm_patchCheckRadius.Get();
+	if ( dbgR > 0.f )
+	{
+		int misses = 0, samples = 0;
+		vec3_t missAt;
+		for ( i = 0; i < grid.width - 1; i++ )
+		for ( j = 0; j < grid.height - 1; j++ )
+		for ( int t = 0; t < 2; t++ )
+		{
+			float *a = t ? grid.points[ i + 1 ][ j + 1 ] : grid.points[ i ][ j ];
+			float *b = t ? grid.points[ i ][ j + 1 ] : grid.points[ i + 1 ][ j ];
+			float *c = t ? grid.points[ i ][ j ] : grid.points[ i + 1 ][ j + 1 ];
+			const int N = 6;
+			for ( int u = 0; u <= N; u++ )
+			for ( int v = 0; u + v <= N; v++ )
+			{
+				vec3_t q;
+				float wa = float( N - u - v ) / N, wb = float( u ) / N, wc = float( v ) / N;
+				for ( int x = 0; x < 3; x++ )
+					q[ x ] = wa * a[ x ] + wb * b[ x ] + wc * c[ x ];
+
+				samples++;
+				if ( !CM_DebugPositionTest( sc, q, dbgR ) )
+				{
+					++misses;
+					VectorCopy( q, missAt );
+				}
+			}
+		}
+
+		if ( misses )
+			Log::Notice( "PATCH HOLE: patch %dx%d (grid %dx%d): %d/%d samples missed, e.g. at %.0f %.0f %.0f", width, height, grid.width, grid.height, misses, samples, missAt[0], missAt[1], missAt[2] );
+	}
 
 	// expand by one unit for epsilon purposes
 	sc->bounds[ 0 ][ 0 ] -= 1;

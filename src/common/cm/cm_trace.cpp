@@ -252,7 +252,7 @@ static void CM_TestBoxInBrush( traceWork_t *tw, const cbrush_t *brush )
 CM_PositionTestInSurfaceCollide
 ====================
 */
-static bool CM_PositionTestInSurfaceCollide( traceWork_t *tw, const cSurfaceCollide_t *sc )
+bool CM_PositionTestInSurfaceCollide( traceWork_t *tw, const cSurfaceCollide_t *sc )
 {
 	int      i, j;
 	float    offset, t;
